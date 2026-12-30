@@ -15,9 +15,11 @@ const DIM = '#8a6a48'
 const PANE = 'token-optimizer'
 const CACHE_TTL_MS = 60 * 60 * 1000
 // Saídas de Bash maiores que isto são cortadas (cabeça + cauda) antes de entrarem no contexto.
-const MAX_OUTPUT_CHARS = 12_000
-const KEEP_HEAD = 5_000
-const KEEP_TAIL = 5_000
+type Limits = { max: number; head: number; tail: number }
+const NORMAL: Limits = { max: 12_000, head: 5_000, tail: 5_000 }
+// Poupador: abaixo desta qualidade corta mais cedo e também as saídas do PowerShell.
+const SAVER_BELOW = 80
+const SAVER: Limits = { max: 4_000, head: 1_500, tail: 1_500 }
 const FULL_OUTPUT_DIR = '/tmp/token-optimizer'
 
 const HANDOFF_PROMPT =
@@ -71,14 +73,19 @@ function advice(ctx: number, comp: number, cacheLeftMin: number | null): string 
   return 'sistema nominal'
 }
 
-function trim(text: string): { text: string; cut: number } {
-  if (text.length <= MAX_OUTPUT_CHARS) return { text, cut: 0 }
-  const cut = text.length - KEEP_HEAD - KEEP_TAIL
+async function isSaving($: EngineInterface): Promise<boolean> {
+  const u = await read($, usage)
+  return quality(u.contextPercent ?? 0, await read($, compactions)) < SAVER_BELOW
+}
+
+function trim(text: string, limits: Limits): { text: string; cut: number } {
+  if (text.length <= limits.max) return { text, cut: 0 }
+  const cut = text.length - limits.head - limits.tail
   return {
     text:
-      text.slice(0, KEEP_HEAD) +
+      text.slice(0, limits.head) +
       `\n\n… [token-optimizer: ${cut} caracteres cortados do meio] …\n\n` +
-      text.slice(-KEEP_TAIL),
+      text.slice(-limits.tail),
     cut,
   }
 }
@@ -196,6 +203,7 @@ async function drawBand($: EngineInterface, ui: Ui) {
           {u.fiveHourPercent !== null ? <Text color={DIM}> 5h</Text> : null}
         </Box>
         <Box>
+          {q < SAVER_BELOW ? <Text color={NEON_YELLOW}>poupador ligado · </Text> : null}
           <Text color={DIM}>
             {MOOD_LABEL[m]} · ✂ {trimmed} saídas cortadas · ~{savedK}k tokens poupados{comp > 0 ? ` · ${comp}x compactado` : ''}
           </Text>
@@ -345,25 +353,33 @@ export const register: Register = on => {
   }).catch(($, e, next) => next(e))
 
   // Corta saídas enormes de comandos: a saída completa fica guardada num ficheiro.
-  on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
+  on('tool.call', { tool: ['Bash', 'PowerShell'] }, async ($, e, next) => {
     const ran = await next(e)
     if (ran.deny !== undefined || ran.isError === true) return ran
     const r = ran.result
-    if (r.isImage || r.backgroundTaskId !== undefined || r.structuredContent !== undefined) return ran
+    if (r.isImage || r.backgroundTaskId !== undefined) return ran
+    if ('structuredContent' in r && r.structuredContent !== undefined) return ran
 
-    const out = trim(r.stdout)
-    const err = trim(r.stderr)
-    const cut = out.cut + err.cut
-    if (cut === 0) return ran
+    const saving = await isSaving($)
+    if (e.tool === 'PowerShell' && !saving) return ran
+    const limits = saving ? SAVER : NORMAL
+    let out = trim(r.stdout, limits)
+    let err = trim(r.stderr, limits)
+    if (out.cut + err.cut === 0) return ran
 
     const file = `${FULL_OUTPUT_DIR}/${e.tool_use_id ?? String(Date.now())}.log`
     let note = `\n[saída completa em ${file} — usa grep/sed -n nesse ficheiro se precisares do meio]`
     try {
       await $.fs.write(file, `$ ${e.command}\n\n--- stdout ---\n${r.stdout}\n\n--- stderr ---\n${r.stderr}\n`)
     } catch {
+      // Sem cópia guardada, não corta mais do que o normal.
+      out = trim(r.stdout, NORMAL)
+      err = trim(r.stderr, NORMAL)
+      if (out.cut + err.cut === 0) return ran
       note = '\n[saída completa não guardada; repete o comando filtrado com grep/head/tail se precisares]'
     }
 
+    const cut = out.cut + err.cut
     await update($, savedChars, n => n + cut)
     await update($, trimmedCount, n => n + 1)
 
